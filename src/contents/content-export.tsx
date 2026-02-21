@@ -1,14 +1,21 @@
 import React, { useEffect, useState } from 'react';
-import { Button, Tooltip, Modal, Tree, notification, Progress } from 'antd';
+import { Button, Tooltip, Modal, Tree, notification, Progress, List, Tag } from 'antd';
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
 import { faShareFromSquare } from '@fortawesome/free-regular-svg-icons';
-import { faRefresh, faFileLines, faFileExcel, faFolder } from '@fortawesome/free-solid-svg-icons';
+import { faRefresh, faFileLines, faFileExcel, faFolder, faCircleInfo } from '@fortawesome/free-solid-svg-icons';
 import type { PlasmoCSConfig } from 'plasmo';
-import { getTreeData, loadAllFileList } from '../services/export-service';
+import {
+    getTreeData,
+    loadRootLevel,
+    loadExplorerFolderChildren,
+    loadWikiNodeChildren,
+    expandSelectionToFiles,
+} from '../services/export-service';
 import type { TreeDataNode } from '../types/feishu';
 import { getFileExtensionByObjType, getFileTypeByObjType } from '../utils/common';
 import { createExportTask, download, waitForExportResult } from '../api/feishu-api';
 import { getCurrentTimestamp, getLocalStorageData, sleep } from '../utils/common';
+import { getExportCache, setExportCache } from '../db/export-cache';
 import type { FeishuFile } from '../types/feishu';
 import JSZip from 'jszip';
 import saveAs from 'file-saver';
@@ -56,21 +63,62 @@ const Menu: React.FC = () => {
     const [isLoading, setIsLoading] = useState(false);
     const [api, contextHolder] = notification.useNotification();
 
+    /** 导出状态：用于状态按钮展示 */
+    interface ExportStatusItem {
+        objToken: string;
+        name: string;
+        path: string;
+        status: 'pending' | 'processing' | 'success' | 'failed';
+        source?: 'cache' | 'download';
+        errorMessage?: string;
+    }
+    const [exportStatus, setExportStatus] = useState<{
+        isExporting: boolean;
+        total: number;
+        current: number;
+        currentFile?: string;
+        items: ExportStatusItem[];
+    } | null>(null);
+    const [isStatusModalOpen, setIsStatusModalOpen] = useState(false);
+
     /**
      * 导出选定的文档
-     * @param {string[]} selectedTokens - 选定的文件 token 列表
+     * @param exportList - 待导出的文件列表（已展开文件夹）
      */
-    async function onExportDocs(selectedTokens: string[]) {
-        console.log('onExportDocs: 开始导出，选定的 tokens:', selectedTokens);
+    async function onExportDocs(exportList: FeishuFile[]) {
+        console.log('onExportDocs: 开始导出，选定的文件:', exportList.length);
         analytics.trackPageView('/export/start', '开始导出');
         const zip = new JSZip();
+        const exportTimestamp = getCurrentTimestamp();
+
+        /** 导出进度记录，用于生成 progress.json */
+        interface ExportProgressItem {
+            objToken: string;
+            name: string;
+            path: string;
+            status: 'success' | 'failed';
+            source?: 'cache' | 'download'; // 复用缓存或新下载
+            errorMessage?: string;
+        }
+        const progressItems: ExportProgressItem[] = [];
+
         try {
-            const fileList = await getLocalStorageData('feishuFileList') as FeishuFile[];
-            console.log('onExportDocs: 从缓存获取文件列表', fileList);
-
-            const exportList = fileList.filter((file: FeishuFile) => selectedTokens.includes(file.obj_token));
-
             console.log(`onExportDocs: 待导出的文件列表，共 ${exportList.length} 个`, exportList);
+
+            // 初始化导出状态，供状态按钮展示
+            const initialItems: ExportStatusItem[] = exportList.map((f) => ({
+                objToken: f.obj_token,
+                name: f.name,
+                path: f.path || '',
+                status: 'pending',
+            }));
+            setExportStatus({
+                isExporting: true,
+                total: exportList.length,
+                current: 0,
+                items: initialItems,
+            });
+            setIsStatusModalOpen(true);
 
             api.info({
                 key: 'export-progress',
@@ -79,12 +127,24 @@ const Menu: React.FC = () => {
                 duration: 0, // 持续显示，直到手动关闭
             });
 
+            const updateExportItem = (objToken: string, update: Partial<ExportStatusItem>) => {
+                setExportStatus((prev) => {
+                    if (!prev) return prev;
+                    const newItems = prev.items.map((item) =>
+                        item.objToken === objToken ? { ...item, ...update } : item
+                    );
+                    const completed = newItems.filter((i) => i.status === 'success' || i.status === 'failed').length;
+                    return { ...prev, items: newItems, current: completed };
+                });
+            };
+
             let count = 0;
             const batchSize = 2; // 设置批处理大小为2
 
             for (let i = 0; i < exportList.length; i += batchSize) {
                 const batch = exportList.slice(i, i + batchSize);
                 await Promise.all(batch.map(async (file) => {
+                    updateExportItem(file.obj_token, { status: 'processing' });
                     const percent = Math.round(((++count) / exportList.length) * 100);
                     api.info({
                         key: 'export-progress',
@@ -97,6 +157,28 @@ const Menu: React.FC = () => {
                     });
 
                     try {
+                        const fileType = getFileExtensionByObjType(file.obj_type);
+                        const folderPath = file.path || '';
+                        const fileName = `${file.name}.${fileType}`;
+                        const fullPath = folderPath ? `${folderPath}/${fileName}` : fileName;
+
+                        // 优先尝试复用缓存（7 天内已导出的文件）
+                        const cached = await getExportCache(file.obj_token);
+                        if (cached && cached.fileType === fileType) {
+                            zip.file(fullPath, cached.blob);
+                            progressItems.push({
+                                objToken: file.obj_token,
+                                name: file.name,
+                                path: fullPath,
+                                status: 'success',
+                                source: 'cache',
+                            });
+                            updateExportItem(file.obj_token, { status: 'success', source: 'cache' });
+                            console.log(`onExportDocs: 文件 ${fileName} 已从缓存复用`);
+                            return;
+                        }
+
+                        // 缓存未命中，走正常导出流程
                         const taskId = await createExportTask({
                             token: file.obj_token,
                             obj_type: file.obj_type
@@ -110,18 +192,66 @@ const Menu: React.FC = () => {
                             if (result && result.url) {
                                 const fileContent = await download(result.url, result.type);
                                 if (fileContent) {
-                                    // 创建文件夹结构
-                                    const folderPath = file.path || '';
-                                    const fileName = `${file.name}.${result.type}`;
-                                    const fullPath = folderPath ? `${folderPath}/${fileName}` : fileName;
                                     zip.file(fullPath, fileContent);
-                                    console.log(`onExportDocs: 文件 ${fileName} 已添加到 zip`);
+                                    progressItems.push({
+                                        objToken: file.obj_token,
+                                        name: file.name,
+                                        path: fullPath,
+                                        status: 'success',
+                                        source: 'download',
+                                    });
+                                    updateExportItem(file.obj_token, { status: 'success', source: 'download' });
+                                    // 保存到缓存供后续复用
+                                    await setExportCache({
+                                        objToken: file.obj_token,
+                                        blob: fileContent,
+                                        fileName: file.name,
+                                        fileType: result.type,
+                                        path: fullPath,
+                                    });
+                                    console.log(`onExportDocs: 文件 ${fileName} 已添加到 zip 并缓存`);
+                                } else {
+                                    progressItems.push({
+                                        objToken: file.obj_token,
+                                        name: file.name,
+                                        path: file.path || '',
+                                        status: 'failed',
+                                        errorMessage: '下载文件失败',
+                                    });
+                                    updateExportItem(file.obj_token, { status: 'failed', errorMessage: '下载文件失败' });
                                 }
+                            } else {
+                                progressItems.push({
+                                    objToken: file.obj_token,
+                                    name: file.name,
+                                    path: file.path || '',
+                                    status: 'failed',
+                                    errorMessage: '获取导出结果失败',
+                                });
+                                updateExportItem(file.obj_token, { status: 'failed', errorMessage: '获取导出结果失败' });
                             }
+                        } else {
+                            progressItems.push({
+                                objToken: file.obj_token,
+                                name: file.name,
+                                path: file.path || '',
+                                status: 'failed',
+                                errorMessage: '创建导出任务失败',
+                            });
+                            updateExportItem(file.obj_token, { status: 'failed', errorMessage: '创建导出任务失败' });
                         }
                     } catch (error) {
+                        const errorMsg = error instanceof Error ? error.message : '未知错误';
                         console.error(`onExportDocs: 导出文件 ${file.name} 失败`, error);
                         analytics.trackError(`导出文件失败`);
+                        progressItems.push({
+                            objToken: file.obj_token,
+                            name: file.name,
+                            path: file.path || '',
+                            status: 'failed',
+                            errorMessage: errorMsg,
+                        });
+                        updateExportItem(file.obj_token, { status: 'failed', errorMessage: errorMsg });
                         api.error({
                             message: '文件导出失败',
                             description: `导出 ${file.name} 时出错，已跳过。`,
@@ -131,16 +261,39 @@ const Menu: React.FC = () => {
                 }));
             }
 
+            // 生成进度文件并加入 zip
+            const progressData = {
+                exportTime: exportTimestamp,
+                total: exportList.length,
+                success: progressItems.filter((i) => i.status === 'success').length,
+                failed: progressItems.filter((i) => i.status === 'failed').length,
+                cacheReused: progressItems.filter((i) => i.source === 'cache').length,
+                newlyDownloaded: progressItems.filter((i) => i.source === 'download').length,
+                items: progressItems,
+            };
+            zip.file('导出进度.json', JSON.stringify(progressData, null, 2));
+
             console.log('onExportDocs: 所有文件处理完成，开始生成 zip 文件');
             const content = await zip.generateAsync({ type: 'blob' });
-            saveAs(content, `飞书文档导出-${getCurrentTimestamp()}.zip`);
+            saveAs(content, `飞书文档导出-${exportTimestamp}.zip`);
             console.log('onExportDocs: zip 文件生成并保存成功');
             analytics.trackPageView('/export/success', '导出成功');
 
+            const successCount = progressData.success;
+            const failedCount = progressData.failed;
+            const cacheCount = progressItems.filter((i) => i.source === 'cache').length;
+            const downloadCount = progressItems.filter((i) => i.source === 'download').length;
+            let desc = failedCount > 0 ? `成功 ${successCount} 个，失败 ${failedCount} 个` : `共 ${exportList.length} 个文档已导出`;
+            if (cacheCount > 0 || downloadCount > 0) {
+                const parts = [];
+                if (cacheCount > 0) parts.push(`${cacheCount} 个复用缓存`);
+                if (downloadCount > 0) parts.push(`${downloadCount} 个新下载`);
+                desc += `（${parts.join('，')}）`;
+            }
             api.success({
                 key: 'export-progress',
                 message: '导出完成',
-                description: `共 ${exportList.length} 个文档已成功导出。`,
+                description: `${desc}。已包含「导出进度.json」。`,
                 duration: 5,
             });
         } catch (error) {
@@ -151,6 +304,8 @@ const Menu: React.FC = () => {
                 message: '导出失败',
                 description: '导出过程中发生错误，请检查控制台日志。'
             });
+        } finally {
+            setExportStatus((prev) => (prev ? { ...prev, isExporting: false } : prev));
         }
     }
 
@@ -218,7 +373,7 @@ const Menu: React.FC = () => {
                     duration: 3,
                 });
 
-                await loadAllFileList();
+                await loadRootLevel();
                 const newData = await getTreeData();
                 if (newData && newData.length > 0) {
                     setTreeData(newData);
@@ -241,15 +396,14 @@ const Menu: React.FC = () => {
     };
 
     /**
-     * 加载数据并显示模态框
+     * 加载数据并显示模态框（懒加载：仅加载根层级）
      */
     const loadDataAndShowModal = async () => {
-        console.log('loadDataAndShowModal: 开始加载数据');
+        console.log('loadDataAndShowModal: 开始加载根层级（懒加载）');
         setIsLoading(true);
         try {
-            await loadAllFileList();
-            const data = await getTreeData();
-            console.log('loadDataAndShowModal: 获取树形数据成功', data);
+            const data = await loadRootLevel();
+            console.log('loadDataAndShowModal: 根层级加载成功', data);
 
             if (data && data.length > 0) {
                 setTreeData(data);
@@ -257,7 +411,7 @@ const Menu: React.FC = () => {
                 api['success']({
                     key: 'loading notification',
                     message: '文档批量导出',
-                    description: '文件列表加载完成！',
+                    description: '根层级已加载，展开文件夹可继续加载子项。',
                     duration: 2,
                 });
             } else {
@@ -286,15 +440,36 @@ const Menu: React.FC = () => {
     /**
      * 模态框确认按钮点击事件处理
      */
-    const handleOk = () => {
-        setIsModalOpen(false);
+    const handleOk = async () => {
         console.log('handleOk: 确认导出，选中的 keys:', checkedKeys);
         if (!checkedKeys.length) {
             console.log('handleOk: 未选择任何文件，操作取消');
             return;
         }
 
-        onExportDocs(checkedKeys.map(key => key.toString()));
+        setIsModalOpen(false);
+        setIsLoading(true);
+        try {
+            const exportList = await expandSelectionToFiles(checkedKeys, treeData);
+            if (exportList.length === 0) {
+                api.warning({
+                    message: '导出',
+                    description: '未找到可导出的文件，请展开文件夹后选择文件。',
+                    duration: 3,
+                });
+                return;
+            }
+            await onExportDocs(exportList);
+        } catch (error) {
+            console.error('handleOk: 展开选择失败', error);
+            api.error({
+                message: '导出失败',
+                description: '解析选中项时出错，请重试。',
+                duration: 3,
+            });
+        } finally {
+            setIsLoading(false);
+        }
     };
 
     /**
@@ -324,12 +499,9 @@ const Menu: React.FC = () => {
                 duration: null,
             });
 
-            // 重新加载文件列表
-            await loadAllFileList();
-            console.log('handleRefresh: 文件列表重新加载完成');
-
-            // 重新获取树形数据
-            const data = await getTreeData();
+            // 重新加载根层级（懒加载）
+            const data = await loadRootLevel();
+            console.log('handleRefresh: 根层级重新加载完成');
             setTreeData(data);
             console.log('handleRefresh: 树形数据重新生成完成');
 
@@ -372,6 +544,64 @@ const Menu: React.FC = () => {
         setSelectedKeys(selectedKeysValue);
     };
 
+    /**
+     * Tree 懒加载：展开时按需加载子节点
+     */
+    const onLoadData = async (node: any) => {
+        const key = node.key;
+        const path = node.path || '';
+
+        const updateTree = (nodes: TreeDataNode[], targetKey: string, newChildren: TreeDataNode[]): TreeDataNode[] => {
+            return nodes.map((n) => {
+                if (n.key === targetKey) {
+                    return { ...n, children: newChildren, isLeaf: newChildren.length === 0 };
+                }
+                if (n.children?.length) {
+                    return { ...n, children: updateTree(n.children, targetKey, newChildren) };
+                }
+                return n;
+            });
+        };
+
+        try {
+            let newChildren: TreeDataNode[] = [];
+            let newFiles: FeishuFile[] = [];
+            if (node.spaceId && node.wikiToken) {
+                const res = await loadWikiNodeChildren(node.spaceId, node.wikiToken, path);
+                newChildren = res.nodes;
+                newFiles = res.files;
+            } else {
+                const res = await loadExplorerFolderChildren(key, path);
+                newChildren = res.nodes;
+                newFiles = res.files;
+            }
+            setTreeData((prev) => updateTree(prev, key, newChildren));
+            if (newFiles.length > 0) {
+                chrome.storage.local.get(['feishuFileList'], (r) => {
+                    const list = (r.feishuFileList as FeishuFile[]) || [];
+                    const merged = [...list];
+                    for (const f of newFiles) {
+                        if (!merged.some((x) => x.obj_token === f.obj_token)) merged.push(f);
+                    }
+                    chrome.storage.local.set({ feishuFileList: merged });
+                });
+            }
+        } catch (error) {
+            console.error('onLoadData 加载失败', error);
+            setTreeData((prev) => updateTree(prev, key, []));
+        }
+    };
+
+    const getStatusTag = (status: ExportStatusItem['status']) => {
+        const map = {
+            pending: { color: 'default', text: '等待中' },
+            processing: { color: 'processing', text: '导出中' },
+            success: { color: 'success', text: '成功' },
+            failed: { color: 'error', text: '失败' },
+        };
+        return <Tag color={map[status].color}>{map[status].text}</Tag>;
+    };
+
     return (
         <>
             {contextHolder}
@@ -388,6 +618,19 @@ const Menu: React.FC = () => {
                     }} 
                     loading={isLoading}
                     disabled={isLoading}
+                />
+            </Tooltip>
+            <Tooltip placement="bottom" title='导出进度'>
+                <Button 
+                    type="text" 
+                    onClick={() => setIsStatusModalOpen(true)} 
+                    icon={<FontAwesomeIcon icon={faCircleInfo} />} 
+                    style={{ 
+                        marginLeft: '4px', 
+                        color: exportStatus?.isExporting ? 'var(--ant-color-primary)' : 'var(--icon-n2)',
+                        height: '28px',
+                        width: '28px'
+                    }}
                 />
             </Tooltip>
             <Modal 
@@ -416,6 +659,7 @@ const Menu: React.FC = () => {
                 <div style={{ maxHeight: '400px', overflow: 'auto', marginTop: '15px', marginBottom: '15px' }}>
                     <Tree
                         checkable
+                        loadData={onLoadData}
                         onCheck={onCheck}
                         checkedKeys={checkedKeys}
                         onSelect={onSelect}
@@ -447,6 +691,69 @@ const Menu: React.FC = () => {
                         }}
                     />
                 </div>
+            </Modal>
+
+            <Modal
+                title={
+                    <span style={{ fontSize: '16px', fontWeight: '600' }}>
+                        {exportStatus?.isExporting ? '导出进度' : '导出记录'}
+                    </span>
+                }
+                open={isStatusModalOpen}
+                onCancel={() => setIsStatusModalOpen(false)}
+                footer={[
+                    <Button key="close" onClick={() => setIsStatusModalOpen(false)}>
+                        关闭
+                    </Button>,
+                ]}
+                width={500}
+                style={{ top: 20 }}
+            >
+                {exportStatus ? (
+                    <>
+                        <div style={{ marginBottom: 16 }}>
+                            <Progress
+                                percent={
+                                    exportStatus.total > 0
+                                        ? Math.round((exportStatus.current / exportStatus.total) * 100)
+                                        : 0
+                                }
+                                status={exportStatus.isExporting ? 'active' : 'success'}
+                            />
+                            <div style={{ marginTop: 8, color: '#666', fontSize: 13 }}>
+                                {exportStatus.isExporting
+                                    ? `正在导出 ${exportStatus.current}/${exportStatus.total}`
+                                    : `已完成 ${exportStatus.current}/${exportStatus.total}`}
+                            </div>
+                        </div>
+                        <List
+                            size="small"
+                            dataSource={exportStatus.items}
+                            renderItem={(item) => (
+                                <List.Item>
+                                    <div style={{ width: '100%' }}>
+                                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                                            <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                                {item.name}
+                                            </span>
+                                            {getStatusTag(item.status)}
+                                        </div>
+                                        {item.errorMessage && (
+                                            <div style={{ fontSize: 12, color: '#ff4d4f', marginTop: 4 }}>
+                                                {item.errorMessage}
+                                            </div>
+                                        )}
+                                    </div>
+                                </List.Item>
+                            )}
+                            style={{ maxHeight: 300, overflowY: 'auto' }}
+                        />
+                    </>
+                ) : (
+                    <div style={{ textAlign: 'center', color: '#999', padding: 40 }}>
+                        暂无导出记录，请先进行批量导出
+                    </div>
+                )}
             </Modal>
 
         </>

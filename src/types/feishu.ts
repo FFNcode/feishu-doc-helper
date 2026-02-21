@@ -170,12 +170,18 @@ export interface TreeDataNode {
     children?: TreeDataNode[];
     // 扩展属性
     type: 'folder' | 'file';
-    obj_token: string;  
+    obj_token: string;
     path: string;
     obj_type?: number;
     url?: string;
     checkable?: boolean;
     selectable?: boolean;
+    /** 是否为叶子节点（文件为 true，未加载子项的文件夹为 false） */
+    isLeaf?: boolean;
+    /** 知识库加载所需：空间 ID */
+    spaceId?: string;
+    /** 知识库加载所需：节点 wiki_token */
+    wikiToken?: string;
 }
 
 /**

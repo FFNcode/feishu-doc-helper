@@ -1,7 +1,7 @@
 {
   "name": "feishu-doc-helper",
   "displayName": "飞书文档助手",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "飞书文档助手：支持批量导出飞书云文档及知识库，文档随机漫游等功能。",
   "author": "三此君",
   "scripts": {
@@ -21,6 +21,7 @@
     "@fortawesome/free-solid-svg-icons": "^6.5.1",
     "@notionhq/client": "^2.2.5",
     "crypto-js": "^4.1.1",
+    "dexie": "^4.3.0",
     "file-saver": "^2.0.5",
     "jszip": "^3.10.1",
     "plasmo": "0.90.5",

@@ -31,14 +31,14 @@ const AboutPageContent = () => {
   return (
     <div style={{ padding: '10px', width: '350px' }}>
       <Paragraph>
-        我是三此君，6 年大厂程序员，独立开发者，AI 创业者，环国自驾中，在路上探索与创造。
+        AI
       </Paragraph>
       <Paragraph>
         分享独立开发的产品，AI 创业实录，环国旅行见闻。
       </Paragraph>
-      <Paragraph>
+      {/* <Paragraph>
         访问我的<Button type="link" onClick={() => openLink("https://sancijun.com/")} style={{ padding: 0 }}> 个人网站 </Button>了解更多内容，获取<Button type="link" onClick={() => openLink("https://sancijun.com/create")} style={{ padding: 0 }}>更多资源</Button>~
-      </Paragraph>
+      </Paragraph> */}
 
       <div style={{ display: 'flex', justifyContent: 'flex-start', gap: '8px', flexWrap: 'wrap', marginBottom: '12px' }}>
         <Button onClick={() => openLink("https://sancijun.com/create/feishu-doc-helper")}>
