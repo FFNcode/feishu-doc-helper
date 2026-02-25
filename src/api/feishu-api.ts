@@ -1,5 +1,6 @@
 import { v4 as uuidv4 } from 'uuid';
 import {getFileExtensionByObjType, getFileTypeByObjType, sleep} from '../utils/common'
+import { generateCurlCommand } from '../utils/curl-helper';
 import type {
     FeishuFile,
     FeishuFolder,
@@ -8,7 +9,8 @@ import type {
     WikiTreeResponse,
     FeishuApiResponse,
     ExportTaskResponse,
-    ExportResultResponse
+    ExportResultResponse,
+    ExportTaskErrorDetail
 } from '../types/feishu';
 
 
@@ -189,62 +191,123 @@ export async function fetchMySpaceFileList() {
     }
 }
 
+/** 创建导出任务结果：成功返回 ticket，失败返回 error 详情 */
+export type CreateExportTaskResult =
+    | { ticket: string; error?: never }
+    | { ticket: null; error: ExportTaskErrorDetail };
+
 /**
  * @description 创建导出任务
  * @param data 包含token和type的对象
- * @returns 返回导出任务的ticket，如果失败则返回null
+ * @returns 成功返回 { ticket }，失败返回 { ticket: null, error }，error 含完整请求/响应及 curl 回放命令
  */
-export async function createExportTask(data: { token: string; obj_type: number }): Promise<string | null> {
+export async function createExportTask(data: { token: string; obj_type: number }): Promise<CreateExportTaskResult> {
     console.log('[createExportTask] creating export task with data:', data);
+    await sleep(500);
+    const requestId = 'bbAtOlQGYEbs-' + uuidv4().replace(/-/g, '');
+    const fileType = getFileTypeByObjType(data.obj_type);
+    const fileExtension = getFileExtensionByObjType(data.obj_type);
+
+    const requestData = {
+        token: data.token,
+        type: fileType,
+        file_extension: fileExtension,
+        event_source: 1,
+        need_comment: false
+    };
+
+    const url = `${window.location.origin}/space/api/export/create/?synced_block_host_token=${data.token}&synced_block_host_type=${fileType}`;
+    const csrfToken = await getCookies('_csrf_token');
+    const requestHeaders: Record<string, string> = {
+        "accept": "application/json, text/plain, */*",
+        "accept-language": "zh-CN,zh;q=0.9",
+        "content-type": "application/json",
+        "context": `${requestId};os=mac;app_version=1.0.13.3784;os_version=10.15.7;platform=web`,
+        "doc-biz": "Lark",
+        "pragma": "no-cache",
+        "request-id": requestId,
+        "rpc-persist-lane-c-lark-uid": "0",
+        "sec-ch-ua-mobile": "?0",
+        "sec-fetch-dest": "empty",
+        "sec-fetch-mode": "cors",
+        "sec-fetch-site": "same-origin",
+        "x-csrftoken": csrfToken || "",
+        "x-request-id": requestId,
+        "x-tt-trace-id": requestId,
+        "referer": window.location.href,
+    };
+
+    const requestBody = JSON.stringify(requestData);
+
     try {
-        await sleep(500);
-        const requestId = 'bbAtOlQGYEbs-' + uuidv4().replace(/-/g, '');
-        
-        const requestData = {
-            "token": data.token,
-            "type": getFileTypeByObjType(data.obj_type),
-            "file_extension": getFileExtensionByObjType(data.obj_type),
-            "event_source": 1,
-            "need_comment": false
-        };
-        
-        let resp = await fetch(`${window.location.origin}/space/api/export/create/?synced_block_host_token=${data.token}&synced_block_host_type=${getFileTypeByObjType(data.obj_type)}`, {
-            "headers": {
-                "accept": "application/json, text/plain, */*",
-                "accept-language": "zh-CN,zh;q=0.9",
-                "content-type": "application/json",
-                "context": `${requestId};os=mac;app_version=1.0.13.3784;os_version=10.15.7;platform=web`,
-                "doc-biz": "Lark",
-                "pragma": "no-cache",
-                "request-id": requestId,
-                "rpc-persist-lane-c-lark-uid": "0",
-                "sec-ch-ua-mobile": "?0",
-                "sec-fetch-dest": "empty",
-                "sec-fetch-mode": "cors",
-                "sec-fetch-site": "same-origin",
-                "x-csrftoken": await getCookies('_csrf_token'),
-                "x-request-id": requestId,
-                "x-tt-trace-id": requestId
-            },
-            "referrer": window.location.href,
-            "referrerPolicy": "strict-origin-when-cross-origin",
-            "body": JSON.stringify(requestData),
-            "method": "POST",
-            "mode": "cors",
-            "credentials": "include"
+        const resp = await fetch(url, {
+            headers: { ...requestHeaders },
+            referrer: window.location.href,
+            referrerPolicy: "strict-origin-when-cross-origin",
+            body: requestBody,
+            method: "POST",
+            mode: "cors",
+            credentials: "include"
         });
-        if (!resp.ok) {
-            console.error(`[createExportTask] HTTP error! status: ${resp.status}`);
-            throw new Error(`HTTP error! status: ${resp.status}`);
+
+        const responseBody = await resp.text();
+        let json: { code?: number; msg?: string; data?: { ticket?: string } } = {};
+        try {
+            json = JSON.parse(responseBody);
+        } catch {
+            // 响应非 JSON
         }
-        let json = await resp.json();
-        console.log('[createExportTask] response:', json);
+
+        if (!resp.ok) {
+            const errorDetail: ExportTaskErrorDetail = {
+                httpStatus: resp.status,
+                apiCode: json.code,
+                apiMsg: json.msg,
+                responseBody,
+                requestUrl: url,
+                requestMethod: "POST",
+                requestHeaders,
+                requestBody,
+                curlCommand: generateCurlCommand({ url, method: "POST", headers: requestHeaders, body: requestBody })
+            };
+            console.error(`[createExportTask] HTTP error! status: ${resp.status}`, json);
+            return { ticket: null, error: errorDetail };
+        }
+
         const ticket = json?.data?.ticket || null;
-        console.log(`[createExportTask] created task with ticket: ${ticket}`);
-        return ticket;
-    } catch (error) {
-        console.error('[createExportTask] error:', error);
-        return null;
+        if (ticket) {
+            console.log(`[createExportTask] created task with ticket: ${ticket}`);
+            return { ticket };
+        }
+
+        // HTTP 200 但无 ticket：API 业务错误
+        const errorDetail: ExportTaskErrorDetail = {
+            httpStatus: resp.status,
+            apiCode: json.code,
+            apiMsg: json.msg,
+            responseBody,
+            requestUrl: url,
+            requestMethod: "POST",
+            requestHeaders,
+            requestBody,
+            curlCommand: generateCurlCommand({ url, method: "POST", headers: requestHeaders, body: requestBody })
+        };
+        console.error(`[createExportTask] API returned no ticket:`, json);
+        return { ticket: null, error: errorDetail };
+    } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        const errorDetail: ExportTaskErrorDetail = {
+            httpStatus: 0,
+            apiMsg: errMsg,
+            responseBody: "",
+            requestUrl: url,
+            requestMethod: "POST",
+            requestHeaders,
+            requestBody,
+            curlCommand: generateCurlCommand({ url, method: "POST", headers: requestHeaders, body: requestBody })
+        };
+        console.error('[createExportTask] error:', err);
+        return { ticket: null, error: errorDetail };
     }
 }
 

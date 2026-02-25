@@ -231,3 +231,27 @@ export interface ExportResultResponse {
         };
     };
 }
+
+/**
+ * @description 创建导出任务失败时的详细错误信息（用于记录和 curl 回放）
+ */
+export interface ExportTaskErrorDetail {
+    /** HTTP 状态码 */
+    httpStatus: number;
+    /** 飞书 API 返回的 code（若有） */
+    apiCode?: number;
+    /** 飞书 API 返回的 msg（若有） */
+    apiMsg?: string;
+    /** 完整响应体（JSON 字符串） */
+    responseBody: string;
+    /** 请求 URL */
+    requestUrl: string;
+    /** 请求方法 */
+    requestMethod: string;
+    /** 请求头（用于 curl 回放） */
+    requestHeaders: Record<string, string>;
+    /** 请求体（JSON 字符串） */
+    requestBody: string;
+    /** 可回放的 curl 命令（需替换 COOKIE_PLACEHOLDER 为实际 Cookie） */
+    curlCommand: string;
+}

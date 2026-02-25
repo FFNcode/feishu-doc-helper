@@ -15,20 +15,29 @@ export const config: PlasmoCSConfig = {
     run_at: "document_start"
 };
 
+const ROAM_CONTAINER_ID = 'feishu-doc-helper-roam-root';
+
 /**
  * 获取根容器，用于挂载 React 组件
- * @returns {Promise<HTMLElement>} 返回一个 Promise，解析为挂载点元素
+ * 避免重复挂载导致 UI 重复和页面刷新
  */
 export const getRootContainer = async () => {
+    const existing = document.getElementById(ROAM_CONTAINER_ID);
+    if (existing) return existing;
+
     let referenceElement;
-    // 尝试多次查找挂载点
     for (let retryCount = 0; retryCount < 50 && !referenceElement; retryCount++) {
-        await sleep(500)
+        await sleep(500);
         referenceElement = document.querySelector('.new-notice-wrapper') || document.querySelector('.suite-notice-center');
-        console.log('getRootContainer: 查找挂载点', referenceElement);
+    }
+    if (!referenceElement) {
+        const fallback = document.createElement('div');
+        fallback.id = ROAM_CONTAINER_ID;
+        document.body.appendChild(fallback);
+        return fallback;
     }
     const menuContainer = document.createElement('div');
-    // 将挂载点插入到参考元素之前
+    menuContainer.id = ROAM_CONTAINER_ID;
     referenceElement.insertAdjacentElement('beforebegin', menuContainer);
     return menuContainer;
 };

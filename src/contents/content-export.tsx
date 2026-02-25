@@ -1,8 +1,8 @@
-import React, { useEffect, useState } from 'react';
-import { Button, Tooltip, Modal, Tree, notification, Progress, List, Tag } from 'antd';
+import React, { useEffect, useRef, useState } from 'react';
+import { Button, Tooltip, Modal, Tree, notification, Progress, List, Tag, Radio, Collapse } from 'antd';
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
 import { faShareFromSquare } from '@fortawesome/free-regular-svg-icons';
-import { faRefresh, faFileLines, faFileExcel, faFolder, faCircleInfo } from '@fortawesome/free-solid-svg-icons';
+import { faRefresh, faFileLines, faFileExcel, faFolder, faCircleInfo, faCopy, faPause, faPlay, faStop } from '@fortawesome/free-solid-svg-icons';
 import type { PlasmoCSConfig } from 'plasmo';
 import {
     getTreeData,
@@ -19,6 +19,16 @@ import { getExportCache, setExportCache } from '../db/export-cache';
 import type { FeishuFile } from '../types/feishu';
 import JSZip from 'jszip';
 import saveAs from 'file-saver';
+import {
+    isFileSystemAccessSupported,
+    showDirectoryPicker,
+    writeFileToFolder,
+    readProgressFile,
+    writeProgressFile,
+    getSuccessObjTokens,
+    generateFailureReplayContent,
+    type ExportProgressData,
+} from '../utils/file-system';
 
 import '../styles/content-menu.css';
 import { analytics } from '../utils/baidu-analytics';
@@ -31,20 +41,29 @@ export const config: PlasmoCSConfig = {
     run_at: "document_idle"
 };
 
+const ROOT_CONTAINER_ID = 'feishu-doc-helper-root';
+
 /**
  * 获取根容器，用于挂载 React 组件
- * @returns {Promise<HTMLElement>} 返回一个 Promise，解析为挂载点元素
+ * 避免重复挂载导致 UI 重复和页面刷新
  */
 export const getRootContainer = async () => {
+    const existing = document.getElementById(ROOT_CONTAINER_ID);
+    if (existing) return existing;
+
     let referenceElement;
-    // 尝试多次查找挂载点
     for (let retryCount = 0; retryCount < 50 && !referenceElement; retryCount++) {
         await sleep(500);
         referenceElement = document.querySelector('.new-notice-wrapper') || document.querySelector('.suite-notice-center');
-        console.log('getRootContainer: 查找挂载点', referenceElement);
+    }
+    if (!referenceElement) {
+        const fallback = document.createElement('div');
+        fallback.id = ROOT_CONTAINER_ID;
+        document.body.appendChild(fallback);
+        return fallback;
     }
     const menuContainer = document.createElement('div');
-    // 将挂载点插入到参考元素之前
+    menuContainer.id = ROOT_CONTAINER_ID;
     referenceElement.insertAdjacentElement('afterend', menuContainer);
     return menuContainer;
 };
@@ -71,6 +90,8 @@ const Menu: React.FC = () => {
         status: 'pending' | 'processing' | 'success' | 'failed';
         source?: 'cache' | 'download';
         errorMessage?: string;
+        /** 失败时的完整错误详情（含 curl 回放命令） */
+        errorDetails?: import('../types/feishu').ExportTaskErrorDetail;
     }
     const [exportStatus, setExportStatus] = useState<{
         isExporting: boolean;
@@ -81,17 +102,42 @@ const Menu: React.FC = () => {
     } | null>(null);
     const [isStatusModalOpen, setIsStatusModalOpen] = useState(false);
 
+    /** 导出模式：zip 打包下载 | folder 直接保存到本地目录（实时可见，支持断点续传） */
+    const [exportMode, setExportMode] = useState<'zip' | 'folder'>(
+        () => (isFileSystemAccessSupported() ? 'folder' : 'zip')
+    );
+
+    /** 保存到文件夹模式：用户已选的目录（可选，提前选择或导出时选择） */
+    const [selectedDirHandle, setSelectedDirHandle] = useState<FileSystemDirectoryHandle | null>(null);
+    const [selectedDirName, setSelectedDirName] = useState<string>('');
+
+    /** 导出控制：暂停、继续、取消 */
+    const exportControlRef = useRef<{
+        aborted: boolean;
+        paused: boolean;
+        resume: () => void;
+    }>({ aborted: false, paused: false, resume: () => {} });
+    const [isExportPaused, setIsExportPaused] = useState(false);
+
     /**
      * 导出选定的文档
      * @param exportList - 待导出的文件列表（已展开文件夹）
+     * @param dirHandle - 可选，用户选择的本地目录（保存到文件夹模式）
      */
-    async function onExportDocs(exportList: FeishuFile[]) {
-        console.log('onExportDocs: 开始导出，选定的文件:', exportList.length);
-        analytics.trackPageView('/export/start', '开始导出');
-        const zip = new JSZip();
+    async function onExportDocs(
+        exportList: FeishuFile[],
+        dirHandle?: FileSystemDirectoryHandle | null
+    ) {
+        const useFolder = exportMode === 'folder' && dirHandle;
+        exportControlRef.current = { aborted: false, paused: false, resume: () => {} };
+        setIsExportPaused(false);
+        console.log('onExportDocs: 开始导出，模式:', useFolder ? '保存到文件夹' : 'ZIP', '文件数:', exportList.length);
+        analytics.trackPageView('/export/start', useFolder ? '保存到文件夹' : 'ZIP导出');
+
+        const zip = useFolder ? null : new JSZip();
         const exportTimestamp = getCurrentTimestamp();
 
-        /** 导出进度记录，用于生成 progress.json */
+        /** 导出进度记录 */
         interface ExportProgressItem {
             objToken: string;
             name: string;
@@ -99,14 +145,45 @@ const Menu: React.FC = () => {
             status: 'success' | 'failed';
             source?: 'cache' | 'download'; // 复用缓存或新下载
             errorMessage?: string;
+            errorDetails?: import('../types/feishu').ExportTaskErrorDetail;
+            objType?: number;
         }
         const progressItems: ExportProgressItem[] = [];
 
+        /** 已成功导出的 obj_token（从 导出进度.json 读取，用于跳过重复下载） */
+        let skipTokens = new Set<string>();
+        let existingProgressItems: ExportProgressData['items'] = [];
+        if (useFolder && dirHandle) {
+            const existingProgress = await readProgressFile(dirHandle);
+            if (existingProgress) {
+                skipTokens = getSuccessObjTokens(existingProgress);
+                existingProgressItems = existingProgress.items.filter((i) => i.status === 'success');
+                if (skipTokens.size > 0) {
+                    api.info({
+                        key: 'export-skip',
+                        message: '检测到已有导出进度',
+                        description: `将跳过 ${skipTokens.size} 个已下载文件`,
+                        duration: 2,
+                    });
+                }
+            }
+        }
+
         try {
-            console.log(`onExportDocs: 待导出的文件列表，共 ${exportList.length} 个`, exportList);
+            const toExport = exportList.filter((f) => !skipTokens.has(f.obj_token));
+            if (toExport.length === 0 && skipTokens.size > 0) {
+                api.success({
+                    message: '导出完成',
+                    description: '所有文件已存在，无需重复下载。',
+                    duration: 3,
+                });
+                return;
+            }
+            const totalCount = toExport.length;
+            console.log(`onExportDocs: 待导出 ${totalCount} 个，跳过 ${skipTokens.size} 个`, toExport);
 
             // 初始化导出状态，供状态按钮展示
-            const initialItems: ExportStatusItem[] = exportList.map((f) => ({
+            const initialItems: ExportStatusItem[] = toExport.map((f) => ({
                 objToken: f.obj_token,
                 name: f.name,
                 path: f.path || '',
@@ -114,7 +191,7 @@ const Menu: React.FC = () => {
             }));
             setExportStatus({
                 isExporting: true,
-                total: exportList.length,
+                total: totalCount,
                 current: 0,
                 items: initialItems,
             });
@@ -122,10 +199,18 @@ const Menu: React.FC = () => {
 
             api.info({
                 key: 'export-progress',
-                message: '正在准备导出...',
-                description: `共 ${exportList.length} 个文件`,
-                duration: 0, // 持续显示，直到手动关闭
+                message: useFolder ? '正在保存到文件夹...' : '正在准备导出...',
+                description: `共 ${totalCount} 个文件${skipTokens.size > 0 ? `，跳过 ${skipTokens.size} 个已存在` : ''}`,
+                duration: 0,
             });
+
+            const saveFile = async (fullPath: string, blob: Blob) => {
+                if (useFolder && dirHandle) {
+                    await writeFileToFolder(dirHandle, fullPath, blob);
+                } else if (zip) {
+                    zip.file(fullPath, blob);
+                }
+            };
 
             const updateExportItem = (objToken: string, update: Partial<ExportStatusItem>) => {
                 setExportStatus((prev) => {
@@ -139,16 +224,23 @@ const Menu: React.FC = () => {
             };
 
             let count = 0;
-            const batchSize = 2; // 设置批处理大小为2
+            const batchSize = 2;
 
-            for (let i = 0; i < exportList.length; i += batchSize) {
-                const batch = exportList.slice(i, i + batchSize);
+            for (let i = 0; i < toExport.length; i += batchSize) {
+                const ctrl = exportControlRef.current;
+                if (ctrl.aborted) break;
+                while (ctrl.paused && !ctrl.aborted) {
+                    await new Promise<void>((r) => { ctrl.resume = r; });
+                }
+                if (ctrl.aborted) break;
+
+                const batch = toExport.slice(i, i + batchSize);
                 await Promise.all(batch.map(async (file) => {
                     updateExportItem(file.obj_token, { status: 'processing' });
-                    const percent = Math.round(((++count) / exportList.length) * 100);
+                    const percent = Math.round(((++count) / totalCount) * 100);
                     api.info({
                         key: 'export-progress',
-                        message: `正在导出 (${count}/${exportList.length})`,
+                        message: useFolder ? `正在保存 (${count}/${totalCount})` : `正在导出 (${count}/${totalCount})`,
                         description: <>
                             <div>{file.name}</div>
                             <Progress percent={percent} />
@@ -165,7 +257,7 @@ const Menu: React.FC = () => {
                         // 优先尝试复用缓存（7 天内已导出的文件）
                         const cached = await getExportCache(file.obj_token);
                         if (cached && cached.fileType === fileType) {
-                            zip.file(fullPath, cached.blob);
+                            await saveFile(fullPath, cached.blob);
                             progressItems.push({
                                 objToken: file.obj_token,
                                 name: file.name,
@@ -179,20 +271,21 @@ const Menu: React.FC = () => {
                         }
 
                         // 缓存未命中，走正常导出流程
-                        const taskId = await createExportTask({
+                        const createResult = await createExportTask({
                             token: file.obj_token,
                             obj_type: file.obj_type
                         });
-                        console.log(`onExportDocs: 创建导出任务成功，文件: ${file.name}, 任务ID: ${taskId}`);
+                        const taskId = createResult.ticket;
 
                         if (taskId) {
+                            console.log(`onExportDocs: 创建导出任务成功，文件: ${file.name}, 任务ID: ${taskId}`);
                             const result = await waitForExportResult(taskId, file.obj_token, file.obj_type);
                             console.log(`onExportDocs: 获取导出结果成功，文件: ${file.name}`, result);
 
                             if (result && result.url) {
                                 const fileContent = await download(result.url, result.type);
                                 if (fileContent) {
-                                    zip.file(fullPath, fileContent);
+                                    await saveFile(fullPath, fileContent);
                                     progressItems.push({
                                         objToken: file.obj_token,
                                         name: file.name,
@@ -231,14 +324,20 @@ const Menu: React.FC = () => {
                                 updateExportItem(file.obj_token, { status: 'failed', errorMessage: '获取导出结果失败' });
                             }
                         } else {
+                            const errDetail = createResult.error;
+                            const errMsg = errDetail
+                                ? `创建导出任务失败 (HTTP ${errDetail.httpStatus}${errDetail.apiCode ? `, API code: ${errDetail.apiCode}` : ''}${errDetail.apiMsg ? `: ${errDetail.apiMsg}` : ''})`
+                                : '创建导出任务失败';
                             progressItems.push({
                                 objToken: file.obj_token,
                                 name: file.name,
                                 path: file.path || '',
                                 status: 'failed',
-                                errorMessage: '创建导出任务失败',
+                                errorMessage: errMsg,
+                                errorDetails: errDetail,
+                                objType: file.obj_type,
                             });
-                            updateExportItem(file.obj_token, { status: 'failed', errorMessage: '创建导出任务失败' });
+                            updateExportItem(file.obj_token, { status: 'failed', errorMessage: errMsg, errorDetails: errDetail });
                         }
                     } catch (error) {
                         const errorMsg = error instanceof Error ? error.message : '未知错误';
@@ -258,44 +357,92 @@ const Menu: React.FC = () => {
                             duration: 3,
                         });
                     }
+
+                    if (useFolder && dirHandle) {
+                        const mergedItems = [
+                            ...existingProgressItems.filter((e) => !progressItems.some((p) => p.objToken === e.objToken)),
+                            ...progressItems,
+                        ];
+                        const progressData: ExportProgressData = {
+                            exportTime: exportTimestamp,
+                            total: exportList.length,
+                            success: mergedItems.filter((i) => i.status === 'success').length,
+                            failed: progressItems.filter((i) => i.status === 'failed').length,
+                            cacheReused: progressItems.filter((i) => i.source === 'cache').length,
+                            newlyDownloaded: progressItems.filter((i) => i.source === 'download').length,
+                            items: mergedItems,
+                        };
+                        await writeProgressFile(dirHandle, progressData);
+                    }
                 }));
             }
 
-            // 生成进度文件并加入 zip
-            const progressData = {
+            const mergedItems = [
+                ...existingProgressItems.filter((e) => !progressItems.some((p) => p.objToken === e.objToken)),
+                ...progressItems,
+            ];
+            const progressData: ExportProgressData = {
                 exportTime: exportTimestamp,
                 total: exportList.length,
-                success: progressItems.filter((i) => i.status === 'success').length,
+                success: mergedItems.filter((i) => i.status === 'success').length,
                 failed: progressItems.filter((i) => i.status === 'failed').length,
                 cacheReused: progressItems.filter((i) => i.source === 'cache').length,
                 newlyDownloaded: progressItems.filter((i) => i.source === 'download').length,
-                items: progressItems,
+                items: mergedItems,
             };
-            zip.file('导出进度.json', JSON.stringify(progressData, null, 2));
 
-            console.log('onExportDocs: 所有文件处理完成，开始生成 zip 文件');
-            const content = await zip.generateAsync({ type: 'blob' });
-            saveAs(content, `飞书文档导出-${exportTimestamp}.zip`);
-            console.log('onExportDocs: zip 文件生成并保存成功');
-            analytics.trackPageView('/export/success', '导出成功');
+            const wasAborted = exportControlRef.current.aborted;
+            if (wasAborted) {
+                api.info({
+                    key: 'export-progress',
+                    message: '导出已取消',
+                    description: `已导出 ${progressItems.length} 个文件，可稍后继续导出到同一目录以断点续传。`,
+                    duration: 3,
+                });
+            }
 
-            const successCount = progressData.success;
-            const failedCount = progressData.failed;
-            const cacheCount = progressItems.filter((i) => i.source === 'cache').length;
-            const downloadCount = progressItems.filter((i) => i.source === 'download').length;
-            let desc = failedCount > 0 ? `成功 ${successCount} 个，失败 ${failedCount} 个` : `共 ${exportList.length} 个文档已导出`;
-            if (cacheCount > 0 || downloadCount > 0) {
+            if (useFolder && dirHandle) {
+                await writeProgressFile(dirHandle, progressData);
+                if (progressData.failed > 0 && !wasAborted) {
+                    const replayContent = generateFailureReplayContent(progressData);
+                    if (replayContent.trim()) {
+                        const replayBlob = new Blob([replayContent], { type: 'text/plain;charset=utf-8' });
+                        await writeFileToFolder(dirHandle, '失败记录-curl回放.txt', replayBlob);
+                    }
+                }
+            } else if (zip && !wasAborted) {
+                zip.file('导出进度.json', JSON.stringify(progressData, null, 2));
+                if (progressData.failed > 0) {
+                    const replayContent = generateFailureReplayContent(progressData);
+                    if (replayContent.trim()) {
+                        zip.file('失败记录-curl回放.txt', replayContent);
+                    }
+                }
+                console.log('onExportDocs: 所有文件处理完成，开始生成 zip 文件');
+                const content = await zip.generateAsync({ type: 'blob' });
+                saveAs(content, `飞书文档导出-${exportTimestamp}.zip`);
+                console.log('onExportDocs: zip 文件生成并保存成功');
+            }
+            if (!wasAborted) {
+                analytics.trackPageView('/export/success', '导出成功');
+                const successCount = progressData.success;
+                const failedCount = progressData.failed;
+                const cacheCount = progressItems.filter((i) => i.source === 'cache').length;
+                const downloadCount = progressItems.filter((i) => i.source === 'download').length;
+                let desc = failedCount > 0 ? `成功 ${successCount} 个，失败 ${failedCount} 个` : `共 ${successCount} 个文档已导出`;
                 const parts = [];
                 if (cacheCount > 0) parts.push(`${cacheCount} 个复用缓存`);
                 if (downloadCount > 0) parts.push(`${downloadCount} 个新下载`);
-                desc += `（${parts.join('，')}）`;
+                if (skipTokens.size > 0) parts.push(`${skipTokens.size} 个已存在跳过`);
+                if (parts.length > 0) desc += `（${parts.join('，')}）`;
+                desc += useFolder ? '，文件已实时保存到所选目录。' : '，已包含「导出进度.json」。';
+                api.success({
+                    key: 'export-progress',
+                    message: '导出完成',
+                    description: desc,
+                    duration: 5,
+                });
             }
-            api.success({
-                key: 'export-progress',
-                message: '导出完成',
-                description: `${desc}。已包含「导出进度.json」。`,
-                duration: 5,
-            });
         } catch (error) {
             console.error('onExportDocs: 导出过程中发生严重错误', error);
             analytics.trackError('导出过程中发生严重错误');
@@ -305,7 +452,15 @@ const Menu: React.FC = () => {
                 description: '导出过程中发生错误，请检查控制台日志。'
             });
         } finally {
-            setExportStatus((prev) => (prev ? { ...prev, isExporting: false } : prev));
+            setExportStatus((prev) => {
+                if (prev) {
+                    const final = { ...prev, isExporting: false };
+                    chrome.storage.local.set({ lastExportStatus: final });
+                    return final;
+                }
+                return prev;
+            });
+            setIsExportPaused(false);
         }
     }
 
@@ -373,8 +528,7 @@ const Menu: React.FC = () => {
                     duration: 3,
                 });
 
-                await loadRootLevel();
-                const newData = await getTreeData();
+                const newData = await loadRootLevel();
                 if (newData && newData.length > 0) {
                     setTreeData(newData);
                     console.log('checkAndUpdateData: 后台数据更新成功');
@@ -447,6 +601,32 @@ const Menu: React.FC = () => {
             return;
         }
 
+        let dirHandle: FileSystemDirectoryHandle | null = selectedDirHandle;
+        if (exportMode === 'folder') {
+            if (!isFileSystemAccessSupported()) {
+                api.warning({
+                    message: '不支持保存到文件夹',
+                    description: '当前浏览器不支持，将使用 ZIP 导出。请使用 Chrome 或 Edge 86+。',
+                    duration: 4,
+                });
+                return;
+            }
+            if (!dirHandle) {
+                try {
+                    dirHandle = await showDirectoryPicker();
+                } catch (err) {
+                    if ((err as Error).name !== 'AbortError') {
+                        api.error({ message: '选择目录失败', description: (err as Error).message, duration: 3 });
+                    }
+                    return;
+                }
+                if (!dirHandle) {
+                    api.info({ message: '已取消', description: '未选择保存目录。', duration: 2 });
+                    return;
+                }
+            }
+        }
+
         setIsModalOpen(false);
         setIsLoading(true);
         try {
@@ -459,7 +639,8 @@ const Menu: React.FC = () => {
                 });
                 return;
             }
-            await onExportDocs(exportList);
+
+            await onExportDocs(exportList, dirHandle);
         } catch (error) {
             console.error('handleOk: 展开选择失败', error);
             api.error({
@@ -469,6 +650,29 @@ const Menu: React.FC = () => {
             });
         } finally {
             setIsLoading(false);
+        }
+    };
+
+    /**
+     * 选择保存目录（保存到文件夹模式）
+     */
+    const handlePickDirectory = async () => {
+        if (!isFileSystemAccessSupported()) return;
+        try {
+            const handle = await showDirectoryPicker();
+            if (handle) {
+                setSelectedDirHandle(handle);
+                setSelectedDirName(handle.name);
+                api.success({
+                    message: '已选择目录',
+                    description: `保存位置：${handle.name}`,
+                    duration: 2,
+                });
+            }
+        } catch (err) {
+            if ((err as Error).name !== 'AbortError') {
+                api.error({ message: '选择目录失败', description: (err as Error).message, duration: 3 });
+            }
         }
     };
 
@@ -623,7 +827,15 @@ const Menu: React.FC = () => {
             <Tooltip placement="bottom" title='导出进度'>
                 <Button 
                     type="text" 
-                    onClick={() => setIsStatusModalOpen(true)} 
+                    onClick={async () => {
+                        if (!exportStatus) {
+                            const saved = await getLocalStorageData('lastExportStatus');
+                            if (saved && Array.isArray((saved as any)?.items)) {
+                                setExportStatus(saved as typeof exportStatus);
+                            }
+                        }
+                        setIsStatusModalOpen(true);
+                    }} 
                     icon={<FontAwesomeIcon icon={faCircleInfo} />} 
                     style={{ 
                         marginLeft: '4px', 
@@ -650,12 +862,48 @@ const Menu: React.FC = () => {
                 }
                 open={isModalOpen} 
                 onOk={handleOk} 
-                okText='确认' 
+                okText='确认导出' 
                 onCancel={handleCancel} 
                 cancelText='取消'
                 width={600}
                 style={{ top: 20 }}
             >
+                <div style={{ marginBottom: 12 }}>
+                    <span style={{ marginRight: 8 }}>导出方式：</span>
+                    <Radio.Group
+                        value={exportMode}
+                        onChange={(e) => {
+                            setExportMode(e.target.value);
+                            if (e.target.value === 'zip') setSelectedDirHandle(null);
+                        }}
+                        disabled={!isFileSystemAccessSupported() && exportMode === 'folder'}
+                    >
+                        <Radio value="folder">
+                            保存到文件夹
+                            <span style={{ color: '#999', fontSize: 12, marginLeft: 4 }}>
+                                （实时可见，支持断点续传）
+                            </span>
+                        </Radio>
+                        <Radio value="zip">ZIP 打包下载</Radio>
+                    </Radio.Group>
+                    {exportMode === 'folder' && isFileSystemAccessSupported() && (
+                        <div style={{ marginTop: 8 }}>
+                            <Button type="default" size="small" onClick={handlePickDirectory}>
+                                选择保存目录
+                            </Button>
+                            {selectedDirName && (
+                                <span style={{ marginLeft: 8, color: '#52c41a', fontSize: 12 }}>
+                                    已选：{selectedDirName}
+                                </span>
+                            )}
+                        </div>
+                    )}
+                    {!isFileSystemAccessSupported() && (
+                        <div style={{ color: '#faad14', fontSize: 12, marginTop: 4 }}>
+                            保存到文件夹需 Chrome/Edge 86+
+                        </div>
+                    )}
+                </div>
                 <div style={{ maxHeight: '400px', overflow: 'auto', marginTop: '15px', marginBottom: '15px' }}>
                     <Tree
                         checkable
@@ -701,34 +949,74 @@ const Menu: React.FC = () => {
                 }
                 open={isStatusModalOpen}
                 onCancel={() => setIsStatusModalOpen(false)}
-                footer={[
-                    <Button key="close" onClick={() => setIsStatusModalOpen(false)}>
-                        关闭
-                    </Button>,
-                ]}
+                footer={
+                    exportStatus?.isExporting
+                        ? [
+                              <Button
+                                  key="pause"
+                                  icon={<FontAwesomeIcon icon={isExportPaused ? faPlay : faPause} />}
+                                  onClick={() => {
+                                      const ctrl = exportControlRef.current;
+                                      ctrl.paused = !ctrl.paused;
+                                      setIsExportPaused(ctrl.paused);
+                                      if (!ctrl.paused && ctrl.resume) ctrl.resume();
+                                  }}
+                              >
+                                  {isExportPaused ? '继续' : '暂停'}
+                              </Button>,
+                              <Button
+                                  key="cancel"
+                                  danger
+                                  icon={<FontAwesomeIcon icon={faStop} />}
+                                  onClick={() => {
+                                      exportControlRef.current.aborted = true;
+                                      if (exportControlRef.current.resume) exportControlRef.current.resume();
+                                  }}
+                              >
+                                  取消
+                              </Button>,
+                              <Button key="close" onClick={() => setIsStatusModalOpen(false)}>
+                                  关闭
+                              </Button>,
+                          ]
+                        : [
+                              <Button key="close" onClick={() => setIsStatusModalOpen(false)}>
+                                  关闭
+                              </Button>,
+                          ]
+                }
                 width={500}
                 style={{ top: 20 }}
             >
                 {exportStatus ? (
                     <>
                         <div style={{ marginBottom: 16 }}>
-                            <Progress
-                                percent={
-                                    exportStatus.total > 0
-                                        ? Math.round((exportStatus.current / exportStatus.total) * 100)
-                                        : 0
-                                }
-                                status={exportStatus.isExporting ? 'active' : 'success'}
-                            />
-                            <div style={{ marginTop: 8, color: '#666', fontSize: 13 }}>
-                                {exportStatus.isExporting
-                                    ? `正在导出 ${exportStatus.current}/${exportStatus.total}`
-                                    : `已完成 ${exportStatus.current}/${exportStatus.total}`}
-                            </div>
+                            {(() => {
+                                const total = exportStatus.total || 0;
+                                const completed = exportStatus.items.filter(
+                                    (i) => i.status === 'success' || i.status === 'failed'
+                                ).length;
+                                const percent = total > 0 ? Math.round((completed / total) * 100) : 0;
+                                return (
+                                    <>
+                                        <Progress
+                                            percent={percent}
+                                            format={(p) => `${p}%`}
+                                            status={exportStatus.isExporting ? 'active' : 'success'}
+                                        />
+                                        <div style={{ marginTop: 8, color: '#666', fontSize: 13 }}>
+                                            {exportStatus.isExporting
+                                                ? `正在导出 ${completed}/${total}`
+                                                : `已完成 ${completed}/${total}`}
+                                        </div>
+                                    </>
+                                );
+                            })()}
                         </div>
                         <List
                             size="small"
                             dataSource={exportStatus.items}
+                            rowKey={(item) => item.objToken}
                             renderItem={(item) => (
                                 <List.Item>
                                     <div style={{ width: '100%' }}>
@@ -743,10 +1031,49 @@ const Menu: React.FC = () => {
                                                 {item.errorMessage}
                                             </div>
                                         )}
+                                        {item.status === 'failed' && item.errorDetails && (
+                                            <Collapse size="small" style={{ marginTop: 8 }} ghost>
+                                                <Collapse.Panel key={item.objToken} header="查看详细错误日志与回放命令">
+                                                    <div style={{ fontSize: 12, fontFamily: 'monospace' }}>
+                                                        <div style={{ marginBottom: 8 }}>
+                                                            <strong>错误详情：</strong>
+                                                            <pre style={{ margin: '4px 0', padding: 8, background: '#f5f5f5', borderRadius: 4, overflow: 'auto', maxHeight: 120 }}>
+                                                                {`HTTP: ${item.errorDetails.httpStatus}`}
+                                                                {item.errorDetails.apiCode != null ? `\nAPI code: ${item.errorDetails.apiCode}` : ''}
+                                                                {item.errorDetails.apiMsg ? `\nAPI msg: ${item.errorDetails.apiMsg}` : ''}
+                                                                {item.errorDetails.responseBody ? `\n响应: ${item.errorDetails.responseBody}` : ''}
+                                                            </pre>
+                                                        </div>
+                                                        <div>
+                                                            <div style={{ display: 'flex', alignItems: 'center', marginBottom: 4 }}>
+                                                                <strong>curl 回放命令：</strong>
+                                                                <Button
+                                                                    type="link"
+                                                                    size="small"
+                                                                    icon={<FontAwesomeIcon icon={faCopy} />}
+                                                                    onClick={() => {
+                                                                        navigator.clipboard.writeText(item.errorDetails!.curlCommand);
+                                                                        api.success({ message: '已复制到剪贴板', duration: 2 });
+                                                                    }}
+                                                                >
+                                                                    复制
+                                                                </Button>
+                                                            </div>
+                                                            <pre style={{ margin: 0, padding: 8, background: '#f5f5f5', borderRadius: 4, overflow: 'auto', maxHeight: 150, whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>
+                                                                {item.errorDetails.curlCommand}
+                                                            </pre>
+                                                            <div style={{ marginTop: 4, color: '#999', fontSize: 11 }}>
+                                                                使用前将 COOKIE_PLACEHOLDER 替换为实际 Cookie（开发者工具 → Application → Cookies）
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                </Collapse.Panel>
+                                            </Collapse>
+                                        )}
                                     </div>
                                 </List.Item>
                             )}
-                            style={{ maxHeight: 300, overflowY: 'auto' }}
+                            style={{ maxHeight: 400, overflowY: 'auto' }}
                         />
                     </>
                 ) : (

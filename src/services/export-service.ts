@@ -338,9 +338,14 @@ function convertTreeNodeToTreeData(node: TreeNode): TreeDataNode {
             };
         }
         
+        // 使用 path 作为 key，避免 obj_token 重复导致 Tree 警告 "Same 'key' exist in the Tree"
+        const effectiveKey = node.type === 'file' && node.path && node.label
+            ? `${node.path.replace(/\/$/, '')}/${node.label}`.replace(/\/+/g, '/')
+            : (node.path || node.key);
+
         return {
             title: node.label,
-            key: node.key,
+            key: effectiveKey,
             type: node.type,
             obj_token: node.obj_token,
             path: node.path,
@@ -485,49 +490,72 @@ async function loadRootLevel(): Promise<TreeDataNode[]> {
 
         const myFolder = rootNodes[0];
         if (mySpaceFolder?.node_list?.length) {
-            myFolder.children = mySpaceFolder.node_list.map((token: string) => {
-                const folder = mySpaceFolder.entities.nodes[token];
-                return {
-                    title: (folder?.name || '未命名').replace(/\//g, '-'),
-                    key: folder?.obj_token || token,
-                    type: 'folder' as const,
-                    obj_token: folder?.obj_token || token,
-                    path: `我的文件夹/${(folder?.name || '未命名').replace(/\//g, '-')}`,
-                    isLeaf: false,
-                    children: [],
-                };
-            }).filter((n: TreeDataNode) => n.key);
+            const seenPaths = new Set<string>();
+            myFolder.children = mySpaceFolder.node_list
+                .map((token: string) => {
+                    const folder = mySpaceFolder.entities.nodes[token];
+                    const name = (folder?.name || '未命名').replace(/\//g, '-');
+                    const path = `我的文件夹/${name}`;
+                    if (seenPaths.has(path)) return null;
+                    seenPaths.add(path);
+                    return {
+                        title: name,
+                        key: path,
+                        type: 'folder' as const,
+                        obj_token: folder?.obj_token || token,
+                        path,
+                        isLeaf: false,
+                        children: [],
+                    };
+                })
+                .filter((n): n is TreeDataNode => n !== null);
         }
 
         const shareFolder = rootNodes[1];
         if (shareSpaceFolder?.node_list?.length) {
-            shareFolder.children = shareSpaceFolder.node_list.map((token: string) => {
-                const folder = shareSpaceFolder.entities.nodes[token];
-                return {
-                    title: (folder?.name || '未命名').replace(/\//g, '-'),
-                    key: folder?.obj_token || token,
-                    type: 'folder' as const,
-                    obj_token: folder?.obj_token || token,
-                    path: `共享文件夹/${(folder?.name || '未命名').replace(/\//g, '-')}`,
-                    isLeaf: false,
-                    children: [],
-                };
-            }).filter((n: TreeDataNode) => n.key);
+            const seenPaths = new Set<string>();
+            shareFolder.children = shareSpaceFolder.node_list
+                .map((token: string) => {
+                    const folder = shareSpaceFolder.entities.nodes[token];
+                    const name = (folder?.name || '未命名').replace(/\//g, '-');
+                    const path = `共享文件夹/${name}`;
+                    if (seenPaths.has(path)) return null;
+                    seenPaths.add(path);
+                    return {
+                        title: name,
+                        key: path,
+                        type: 'folder' as const,
+                        obj_token: folder?.obj_token || token,
+                        path,
+                        isLeaf: false,
+                        children: [],
+                    };
+                })
+                .filter((n): n is TreeDataNode => n !== null);
         }
 
         const wikiFolder = rootNodes[2];
         if (wikiSpaces?.length) {
-            wikiFolder.children = wikiSpaces.map((space) => ({
-                title: space.space_name.replace(/\//g, '-'),
-                key: space.root_token,
-                type: 'folder' as const,
-                obj_token: space.root_token,
-                path: `我的知识库/${space.space_name.replace(/\//g, '-')}`,
-                isLeaf: false,
-                spaceId: space.space_id,
-                wikiToken: space.root_token,
-                children: [],
-            }));
+            const seenPaths = new Set<string>();
+            wikiFolder.children = wikiSpaces
+                .map((space) => {
+                    const name = space.space_name.replace(/\//g, '-');
+                    const path = `我的知识库/${name}`;
+                    if (seenPaths.has(path)) return null;
+                    seenPaths.add(path);
+                    return {
+                        title: name,
+                        key: path,
+                        type: 'folder' as const,
+                        obj_token: space.root_token,
+                        path,
+                        isLeaf: false,
+                        spaceId: space.space_id,
+                        wikiToken: space.root_token,
+                        children: [],
+                    };
+                })
+                .filter((n): n is TreeDataNode => n !== null);
         }
     } catch (error) {
         console.warn('[loadRootLevel] 预加载第一层失败，将按需加载', error);
@@ -559,16 +587,19 @@ export async function loadExplorerFolderChildren(
     const ret = token ? await fetchChildrenList(token) : await fetchMySpaceFileList();
     if (!ret?.data?.node_list) return { nodes, files };
 
+    const seenPaths = new Set<string>();
     for (const nodeId of ret.data.node_list) {
         const node = ret.data.entities.nodes[nodeId];
         if (!node?.obj_token) continue;
         const name = (node.name || '未命名').replace(/\//g, '-');
         const path = `${folderPath}/${name}`;
+        if (seenPaths.has(path)) continue;
+        seenPaths.add(path);
 
         if (node.obj_token !== token && node.type === 0) {
             nodes.push({
                 title: name,
-                key: node.obj_token,
+                key: path,
                 type: 'folder',
                 obj_token: node.obj_token,
                 path,
@@ -578,7 +609,7 @@ export async function loadExplorerFolderChildren(
         } else if (node.obj_token !== token && node.type !== 0 && node.url) {
             nodes.push({
                 title: name,
-                key: node.obj_token,
+                key: path,
                 type: 'file',
                 obj_token: node.obj_token,
                 path,
@@ -617,16 +648,19 @@ export async function loadWikiNodeChildren(
     const { nodes: wikiNodes, child_map } = childrenInfo.data.tree;
     const childrenTokens = child_map[wikiToken] || [];
 
+    const seenPaths = new Set<string>();
     for (const childToken of childrenTokens) {
         const childNode = wikiNodes[childToken];
         if (!childNode) continue;
         const name = (childNode.title || '未命名').replace(/\//g, '-');
         const path = `${nodePath}/${name}`;
+        if (seenPaths.has(path)) continue;
+        seenPaths.add(path);
 
         if (childNode.has_child) {
             nodes.push({
                 title: name,
-                key: childNode.obj_token,
+                key: path,
                 type: 'folder',
                 obj_token: childNode.obj_token,
                 path,
@@ -638,7 +672,7 @@ export async function loadWikiNodeChildren(
         } else {
             nodes.push({
                 title: name,
-                key: childNode.obj_token,
+                key: path,
                 type: 'file',
                 obj_token: childNode.obj_token,
                 path,
